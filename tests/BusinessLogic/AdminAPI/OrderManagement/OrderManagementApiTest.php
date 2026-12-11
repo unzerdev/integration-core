@@ -12,7 +12,9 @@ use Unzer\Core\BusinessLogic\Domain\Checkout\Exceptions\CurrencyMismatchExceptio
 use Unzer\Core\BusinessLogic\Domain\Checkout\Models\Amount;
 use Unzer\Core\BusinessLogic\Domain\Checkout\Models\Currency;
 use Unzer\Core\BusinessLogic\Domain\Connection\Exceptions\ConnectionSettingsNotFoundException;
+use Unzer\Core\BusinessLogic\AdminAPI\OrderManagement\Response\CancellationResponse;
 use Unzer\Core\BusinessLogic\AdminAPI\OrderManagement\Response\ChargeResponse;
+use Unzer\Core\BusinessLogic\AdminAPI\OrderManagement\Response\RefundResponse;
 use Unzer\Core\BusinessLogic\ApiFacades\Response\ErrorResponse;
 use Unzer\Core\BusinessLogic\Domain\OrderManagement\Exceptions\ChargePaymentNotReadableException;
 use Unzer\Core\BusinessLogic\Domain\OrderManagement\Models\ChargeResult;
@@ -210,6 +212,9 @@ class OrderManagementApiTest extends BaseTestCase
         );
 
         // Assert
+        self::assertInstanceOf(RefundResponse::class, $response);
+        self::assertSame(RefundResult::SKIPPED, $response->getResult()->getStatus());
+        self::assertSame(RefundSkipReason::NOT_NECESSARY, $response->getResult()->getSkipReason());
         self::assertEquals(
             [
                 'status' => RefundResult::SKIPPED,
@@ -256,6 +261,9 @@ class OrderManagementApiTest extends BaseTestCase
         );
 
         // Assert
+        self::assertInstanceOf(CancellationResponse::class, $response);
+        self::assertSame(CancelResult::SKIPPED, $response->getResult()->getStatus());
+        self::assertSame(CancelSkipReason::NOT_NECESSARY, $response->getResult()->getSkipReason());
         self::assertEquals(
             [
                 'status' => CancelResult::SKIPPED,
