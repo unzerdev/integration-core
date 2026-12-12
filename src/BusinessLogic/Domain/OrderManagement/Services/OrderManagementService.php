@@ -99,67 +99,6 @@ class OrderManagementService
     }
 
     /**
-     * Reads the transaction history a charge decides on. Integrations override it to read the payment
-     * differently, e.g. to throw ChargePaymentNotReadableException instead of returning null on an Unzer error.
-     *
-     * @param string $orderId
-     *
-     * @return TransactionHistory|null
-     *
-     * @throws ChargePaymentNotReadableException
-     */
-    protected function fetchTransactionHistoryForCharge(string $orderId): ?TransactionHistory
-    {
-        return $this->transactionHistoryService->getTransactionHistoryByOrderId($orderId);
-    }
-
-    /**
-     * Decides whether a charge is sent to Unzer. Null means charge; otherwise one of the ChargeSkipReason
-     * constants. The checks are the ones of isChargeNecessary(), each with its own reason; an integration
-     * override of isChargeNecessary() still applies and maps to NOT_NECESSARY.
-     *
-     * @param TransactionHistory $transactionHistory
-     * @param Amount|null $amountToCharge Null charges the total amount.
-     *
-     * @return string|null
-     */
-    protected function getChargeSkipReason(TransactionHistory $transactionHistory, ?Amount $amountToCharge): ?string
-    {
-        if ($amountToCharge === null) {
-            // A full charge has no amount checks of its own; an integration override may still decline it.
-            return $this->isChargeNecessary($transactionHistory, null) ? null : ChargeSkipReason::NOT_NECESSARY;
-        }
-
-        if (!$this->isTransactionHistoryValid($transactionHistory)) {
-            return ChargeSkipReason::INVALID_HISTORY;
-        }
-
-        $stateId = $transactionHistory->getPaymentState()->getId();
-
-        if ($stateId === PaymentState::STATE_CANCELED) {
-            return ChargeSkipReason::PAYMENT_CANCELED;
-        }
-
-        if ($stateId === PaymentState::STATE_CREATE) {
-            return ChargeSkipReason::PAYMENT_NOT_CREATED;
-        }
-
-        $remainingAmount = $transactionHistory->getRemainingAmount();
-
-        if (!$remainingAmount || !$remainingAmount->getValue()) {
-            return ChargeSkipReason::NOTHING_REMAINING;
-        }
-
-        if ($amountToCharge->getValue() > $remainingAmount->getValue()) {
-            return ChargeSkipReason::AMOUNT_EXCEEDS_REMAINING;
-        }
-
-        return $this->isChargeNecessary($transactionHistory, $amountToCharge)
-            ? null
-            : ChargeSkipReason::NOT_NECESSARY;
-    }
-
-    /**
      * Cancels the authorization of the order at Unzer.
      *
      * @param string $orderId
@@ -213,55 +152,6 @@ class OrderManagementService
             ),
             $transactionHistory
         );
-    }
-
-    /**
-     * Reads the transaction history a cancellation is decided on. Integrations may override it, e.g. to read the
-     * payment live.
-     *
-     * @param string $orderId
-     *
-     * @return TransactionHistory|null Null when the payment is not found.
-     */
-    protected function fetchTransactionHistoryForCancel(string $orderId): ?TransactionHistory
-    {
-        return $this->transactionHistoryService->getTransactionHistoryByOrderId($orderId);
-    }
-
-    /**
-     * Why the cancellation is not sent, or null when it is. Without an amount (cancel the whole authorization) only
-     * isCancellationNecessary() is asked, as before; with an amount the history, the state and the remaining amount
-     * are checked first.
-     *
-     * @param TransactionHistory $transactionHistory
-     * @param Amount|null $amount
-     *
-     * @return string|null One of the CancelSkipReason constants, or null.
-     */
-    protected function getCancelSkipReason(TransactionHistory $transactionHistory, ?Amount $amount): ?string
-    {
-        if ($amount !== null) {
-            if (!$this->isTransactionHistoryValid($transactionHistory)) {
-                return CancelSkipReason::INVALID_HISTORY;
-            }
-
-            $state = $transactionHistory->getPaymentState()->getId();
-
-            if ($state === PaymentState::STATE_CANCELED) {
-                return CancelSkipReason::PAYMENT_CANCELED;
-            }
-
-            if ($state === PaymentState::STATE_CREATE) {
-                return CancelSkipReason::PAYMENT_NOT_CREATED;
-            }
-
-            $remaining = $transactionHistory->getRemainingAmount()->getValue();
-            if (!$remaining || $amount->getValue() > $remaining) {
-                return CancelSkipReason::AMOUNT_EXCEEDS_REMAINING;
-            }
-        }
-
-        return $this->isCancellationNecessary($transactionHistory, $amount) ? null : CancelSkipReason::NOT_NECESSARY;
     }
 
     /**
@@ -341,6 +231,177 @@ class OrderManagementService
     }
 
     /**
+     * @param TransactionHistory $transactionHistory
+     * @param Amount $refundAmount
+     * @param string|null $reference
+     *
+     * @return Cancellation The cancellation Unzer created.
+     *
+     * @throws ConnectionSettingsNotFoundException
+     * @throws EncryptionFailedException
+     * @throws PrivateKeyInvalidException
+     * @throws UnzerApiException
+     */
+    public function refundOrderByPayment(
+        TransactionHistory $transactionHistory,
+        Amount $refundAmount,
+        ?string $reference = null
+    ): Cancellation {
+        $paymentId = $transactionHistory->collection()->last()->getPaymentId();
+        $cancellation = new Cancellation($refundAmount->getPriceInCurrencyUnits());
+        $cancellation->setPaymentReference($reference);
+
+        return $this->unzerFactory->makeUnzerAPI()->cancelChargedPayment(
+            $paymentId,
+            $cancellation
+        );
+    }
+
+    /**
+     * @param string $orderId
+     * @param Customer $customer
+     *
+     * @return void
+     *
+     * @throws ConnectionSettingsNotFoundException
+     * @throws EncryptionFailedException
+     * @throws PrivateKeyInvalidException
+     * @throws UnzerApiException
+     */
+    public function updateCustomer(string $orderId, Customer $customer): void
+    {
+        $unzer = $this->unzerFactory->makeUnzerAPI();
+
+        if ($customer->getId() !== null) {
+            $unzer->updateCustomer($customer);
+
+            return;
+        }
+
+        $transactionHistory = $this->transactionHistoryService->getTransactionHistoryByOrderId($orderId);
+        if (!$transactionHistory) {
+            return;
+        }
+
+        $payment = $unzer->fetchPayment($transactionHistory->getOrderId());
+        $existingCustomer = $payment->getCustomer();
+        if (!$existingCustomer) {
+            return;
+        }
+
+        $this->applyCustomerData($existingCustomer, $customer);
+        $unzer->updateCustomer($existingCustomer);
+    }
+
+    /**
+     * Reads the transaction history a charge decides on. Integrations override it to read the payment
+     * differently, e.g. to throw ChargePaymentNotReadableException instead of returning null on an Unzer error.
+     *
+     * @param string $orderId
+     *
+     * @return TransactionHistory|null
+     */
+    protected function fetchTransactionHistoryForCharge(string $orderId): ?TransactionHistory
+    {
+        return $this->transactionHistoryService->getTransactionHistoryByOrderId($orderId);
+    }
+
+    /**
+     * Decides whether a charge is sent to Unzer. Null means charge; otherwise one of the ChargeSkipReason
+     * constants. The checks are the ones of isChargeNecessary(), each with its own reason; an integration
+     * override of isChargeNecessary() still applies and maps to NOT_NECESSARY.
+     *
+     * @param TransactionHistory $transactionHistory
+     * @param Amount|null $amountToCharge Null charges the total amount.
+     *
+     * @return string|null
+     */
+    protected function getChargeSkipReason(TransactionHistory $transactionHistory, ?Amount $amountToCharge): ?string
+    {
+        if ($amountToCharge === null) {
+            // A full charge has no amount checks of its own; an integration override may still decline it.
+            return $this->isChargeNecessary($transactionHistory, null) ? null : ChargeSkipReason::NOT_NECESSARY;
+        }
+
+        if (!$this->isTransactionHistoryValid($transactionHistory)) {
+            return ChargeSkipReason::INVALID_HISTORY;
+        }
+
+        $stateId = $transactionHistory->getPaymentState()->getId();
+
+        if ($stateId === PaymentState::STATE_CANCELED) {
+            return ChargeSkipReason::PAYMENT_CANCELED;
+        }
+
+        if ($stateId === PaymentState::STATE_CREATE) {
+            return ChargeSkipReason::PAYMENT_NOT_CREATED;
+        }
+
+        $remainingAmount = $transactionHistory->getRemainingAmount();
+
+        if (!$remainingAmount || !$remainingAmount->getValue()) {
+            return ChargeSkipReason::NOTHING_REMAINING;
+        }
+
+        if ($amountToCharge->getValue() > $remainingAmount->getValue()) {
+            return ChargeSkipReason::AMOUNT_EXCEEDS_REMAINING;
+        }
+
+        return $this->isChargeNecessary($transactionHistory, $amountToCharge)
+            ? null
+            : ChargeSkipReason::NOT_NECESSARY;
+    }
+
+    /**
+     * Reads the transaction history a cancellation is decided on. Integrations may override it, e.g. to read the
+     * payment live.
+     *
+     * @param string $orderId
+     *
+     * @return TransactionHistory|null Null when the payment is not found.
+     */
+    protected function fetchTransactionHistoryForCancel(string $orderId): ?TransactionHistory
+    {
+        return $this->transactionHistoryService->getTransactionHistoryByOrderId($orderId);
+    }
+
+    /**
+     * Why the cancellation is not sent, or null when it is. Without an amount (cancel the whole authorization) only
+     * isCancellationNecessary() is asked, as before; with an amount the history, the state and the remaining amount
+     * are checked first.
+     *
+     * @param TransactionHistory $transactionHistory
+     * @param Amount|null $amount
+     *
+     * @return string|null One of the CancelSkipReason constants, or null.
+     */
+    protected function getCancelSkipReason(TransactionHistory $transactionHistory, ?Amount $amount): ?string
+    {
+        if ($amount !== null) {
+            if (!$this->isTransactionHistoryValid($transactionHistory)) {
+                return CancelSkipReason::INVALID_HISTORY;
+            }
+
+            $state = $transactionHistory->getPaymentState()->getId();
+
+            if ($state === PaymentState::STATE_CANCELED) {
+                return CancelSkipReason::PAYMENT_CANCELED;
+            }
+
+            if ($state === PaymentState::STATE_CREATE) {
+                return CancelSkipReason::PAYMENT_NOT_CREATED;
+            }
+
+            $remaining = $transactionHistory->getRemainingAmount()->getValue();
+            if (!$remaining || $amount->getValue() > $remaining) {
+                return CancelSkipReason::AMOUNT_EXCEEDS_REMAINING;
+            }
+        }
+
+        return $this->isCancellationNecessary($transactionHistory, $amount) ? null : CancelSkipReason::NOT_NECESSARY;
+    }
+
+    /**
      * Reads the transaction history a refund decides on. Integrations override it to read the payment differently,
      * e.g. to keep the payment for their own checks.
      *
@@ -415,69 +476,6 @@ class OrderManagementService
         }
 
         return $refundable;
-    }
-
-    /**
-     * @param TransactionHistory $transactionHistory
-     * @param Amount $refundAmount
-     * @param string|null $reference
-     *
-     * @return Cancellation The cancellation Unzer created.
-     *
-     * @throws ConnectionSettingsNotFoundException
-     * @throws EncryptionFailedException
-     * @throws PrivateKeyInvalidException
-     * @throws UnzerApiException
-     */
-    public function refundOrderByPayment(
-        TransactionHistory $transactionHistory,
-        Amount $refundAmount,
-        ?string $reference = null
-    ): Cancellation {
-        $paymentId = $transactionHistory->collection()->last()->getPaymentId();
-        $cancellation = new Cancellation($refundAmount->getPriceInCurrencyUnits());
-        $cancellation->setPaymentReference($reference);
-
-        return $this->unzerFactory->makeUnzerAPI()->cancelChargedPayment(
-            $paymentId,
-            $cancellation
-        );
-    }
-
-    /**
-     * @param string $orderId
-     * @param Customer $customer
-     *
-     * @return void
-     *
-     * @throws ConnectionSettingsNotFoundException
-     * @throws EncryptionFailedException
-     * @throws PrivateKeyInvalidException
-     * @throws UnzerApiException
-     */
-    public function updateCustomer(string $orderId, Customer $customer): void
-    {
-        $unzer = $this->unzerFactory->makeUnzerAPI();
-
-        if ($customer->getId() !== null) {
-            $unzer->updateCustomer($customer);
-
-            return;
-        }
-
-        $transactionHistory = $this->transactionHistoryService->getTransactionHistoryByOrderId($orderId);
-        if (!$transactionHistory) {
-            return;
-        }
-
-        $payment = $unzer->fetchPayment($transactionHistory->getOrderId());
-        $existingCustomer = $payment->getCustomer();
-        if (!$existingCustomer) {
-            return;
-        }
-
-        $this->applyCustomerData($existingCustomer, $customer);
-        $unzer->updateCustomer($existingCustomer);
     }
 
     /**
